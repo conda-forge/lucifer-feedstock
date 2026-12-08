@@ -1,0 +1,66 @@
+name: Propose Lucifer rebuild against Bmad
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Check for an update without pushing or opening a PR
+        type: boolean
+        default: true
+  schedule:
+    - cron: "27 9 * * *"
+
+concurrency: propose-bmad-rebuild
+
+jobs:
+  propose:
+    if: github.event.repository.fork && vars.ENABLE_BMAD_UPDATES == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the PR branch to this fork only
+    env:
+      UPSTREAM: conda-forge/lucifer-feedstock
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check published builds against the upstream recipe
+        id: update
+        run: |
+          cp recipe/maintenance/update-bmad.rb "$RUNNER_TEMP/update-bmad.rb"
+          git fetch --depth=1 "https://github.com/$UPSTREAM.git" main
+          git switch --detach FETCH_HEAD
+          curl --fail --silent --show-error --retry 3 https://api.anaconda.org/package/conda-forge/bmad -o "$RUNNER_TEMP/bmad.json"
+          if [[ -f recipe/maintenance/update-bmad.rb ]]; then
+            version=$(ruby recipe/maintenance/update-bmad.rb < "$RUNNER_TEMP/bmad.json")
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Setup has not landed on upstream main; preview only."
+            version=$(ruby "$RUNNER_TEMP/update-bmad.rb" < "$RUNNER_TEMP/bmad.json")
+          fi
+          if [[ -n "$version" ]]; then git diff -- recipe/recipe.yaml; else echo "Bmad pin is current."; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Propose the rebuilt package
+        if: steps.update.outputs.ready == 'true' && steps.update.outputs.version != '' && (github.event_name == 'schedule' || !inputs.preview)
+        env:
+          GH_TOKEN: ${{ secrets.BMAD_PR_TOKEN }}
+          VERSION: ${{ steps.update.outputs.version }}
+        run: |
+          : "${GH_TOKEN:?Set the fork Actions secret BMAD_PR_TOKEN to enable upstream PRs}"
+          branch="bot/bmad-$VERSION"
+          # Leave an open update for maintainers to review, and do not reopen
+          # a rejected candidate. A later published version can be tried.
+          prs=$(gh api --paginate "repos/$UPSTREAM/pulls?state=open&per_page=100" \
+            --jq ".[] | select(.head.repo.full_name == \"$GITHUB_REPOSITORY\" and (.head.ref | startswith(\"bot/bmad-\"))) | .number")
+          if [[ -n "$prs" ]]; then echo "An update PR is already open"; exit 0; fi
+          prior=$(gh api "repos/$UPSTREAM/pulls?state=all&head=$GITHUB_REPOSITORY_OWNER:$branch" --jq '.[].number')
+          if [[ -n "$prior" ]]; then echo "Already proposed $VERSION"; exit 0; fi
+
+          remote=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -z "$remote" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Rebuild Lucifer against Bmad $VERSION"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          gh pr create --repo "$UPSTREAM" --base main --head "$GITHUB_REPOSITORY_OWNER:$branch" \
+            --title "Rebuild Lucifer against Bmad $VERSION" \
+            --body "Published nompi builds are available on all target platforms. Review the feedstock builds and tracking test before merging."
